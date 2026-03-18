@@ -3,7 +3,7 @@ import json
 import logging
 import os
 import time
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -82,6 +82,10 @@ class FlightOption:
     booking_link: Optional[str] = None
     currency: str = "USD"
 
+    layovers: List[Dict[str, Any]] = field(default_factory=list)
+    layover_summary: List[str] = field(default_factory=list)
+    segments: List[Dict[str, Any]] = field(default_factory=list)
+
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
 
@@ -149,6 +153,80 @@ def parse_duration_to_minutes(value: Any) -> int:
 
     return hours * 60 + minutes
 
+def parse_layovers(item: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[str]]:
+    raw = item.get("layovers")
+    if not isinstance(raw, list):
+        return [], []
+
+    layovers: List[Dict[str, Any]] = []
+    layover_summary: List[str] = []
+
+    for layover in raw:
+        if not isinstance(layover, dict):
+            continue
+
+        airport_id = layover.get("id")
+        airport_name = layover.get("name")
+        duration_minutes = parse_duration_to_minutes(layover.get("duration"))
+
+        if duration_minutes == 999999:
+            duration_minutes = None
+
+        layovers.append(
+            {
+                "airport_id": airport_id,
+                "airport_name": airport_name,
+                "duration_minutes": duration_minutes,
+            }
+        )
+
+        summary_bits = []
+        if airport_id:
+            summary_bits.append(str(airport_id))
+        elif airport_name:
+            summary_bits.append(str(airport_name))
+
+        if duration_minutes is not None:
+            summary_bits.append(f"{duration_minutes} min")
+
+        if summary_bits:
+            layover_summary.append(" | ".join(summary_bits))
+
+    return layovers, layover_summary
+
+
+def parse_segments(item: Dict[str, Any]) -> List[Dict[str, Any]]:
+    flights = item.get("flights")
+    if not isinstance(flights, list):
+        return []
+
+    segments: List[Dict[str, Any]] = []
+
+    for seg in flights:
+        if not isinstance(seg, dict):
+            continue
+
+        dep = seg.get("departure_airport", {}) or {}
+        arr = seg.get("arrival_airport", {}) or {}
+
+        segments.append(
+            {
+                "airline": seg.get("airline"),
+                "flight_number": seg.get("flight_number"),
+                "departure_airport_id": dep.get("id"),
+                "departure_airport_name": dep.get("name"),
+                "departure_time": dep.get("time"),
+                "arrival_airport_id": arr.get("id"),
+                "arrival_airport_name": arr.get("name"),
+                "arrival_time": arr.get("time"),
+                "duration_minutes": parse_duration_to_minutes(seg.get("duration")),
+                "airplane": seg.get("airplane"),
+                "travel_class": seg.get("travel_class"),
+            }
+        )
+
+    return segments
+
 
 def generate_departure_dates() -> List[date]:
     dates = []
@@ -189,15 +267,19 @@ def search_travel_explore_exact_pair(
     outbound_date: str,
     return_date: str,
 ) -> List[FlightOption]:
+    """
+    Uses engine=google_travel_explore with exact outbound/return dates.
+    This engine supports multiple departure_id values and exact dates. See SerpApi docs.
+    """
     params = {
         "engine": "google_travel_explore",
         "departure_id": departure_ids_csv,
         "arrival_id": arrival_id,
         "outbound_date": outbound_date,
         "return_date": return_date,
-        "type": 1,
+        "type": 1,                  # round trip
         "travel_class": TRAVEL_CLASS,
-        "stops": 2,
+        "stops": 2,                 # 1 stop or fewer
         "max_duration": MAX_DURATION_MINUTES,
         "currency": CURRENCY,
         "api_key": SERPAPI_KEY,
@@ -207,7 +289,6 @@ def search_travel_explore_exact_pair(
         f"[Stage 1] Explore search | departures={departure_ids_csv} -> {arrival_id} | "
         f"{outbound_date} -> {return_date}"
     )
-
     response = requests.get(SERPAPI_URL, params=params, timeout=60)
     response.raise_for_status()
     payload = response.json()
@@ -217,50 +298,22 @@ def search_travel_explore_exact_pair(
 
     start_date = payload.get("start_date", outbound_date)
     end_date = payload.get("end_date", return_date)
+    flights = payload.get("flights", [])
 
-    # Depending on engine, this may be "flights", "best_flights", etc.
-    flights = payload.get("best_flights", [])
-    logger.info(f"[Stage 1] Raw itineraries returned: {len(flights)}")
+    logger.info(f"[Stage 1] Raw explore flights returned: {len(flights)}")
 
     parsed: List[FlightOption] = []
-
     for item in flights:
-        segments = item.get("flights", [])
-        if not segments:
-            continue
-
-        first_segment = segments[0]
-        last_segment = segments[-1]
-
-        dep_airport = first_segment.get("departure_airport", {}).get("id")
-        arr_airport = last_segment.get("arrival_airport", {}).get("id")
-        airline = first_segment.get("airline", "Unknown")
+        dep_airport = item.get("departure_airport", {}).get("id")
+        arr_airport = item.get("arrival_airport", {}).get("id")
+        airline = item.get("airline", "Unknown")
         price = item.get("price")
-        duration = item.get("total_duration")
-        stops = max(len(segments) - 1, 0)
-
+        duration = parse_duration_to_minutes(item.get("duration"))
+        stops = int(item.get("number_of_stops", 99))
         booking_link = payload.get("google_flights_url")
 
         if dep_airport is None or arr_airport is None or price is None:
             continue
-
-        layovers_raw = item.get("layovers", [])
-        layovers = []
-        layover_summary = []
-
-        for layover in layovers_raw:
-            layover_airport_id = layover.get("id")
-            layover_airport_name = layover.get("name")
-            layover_duration = layover.get("duration")
-
-            layovers.append({
-                "airport_id": layover_airport_id,
-                "airport_name": layover_airport_name,
-                "duration_minutes": layover_duration,
-            })
-
-            if layover_airport_id and layover_duration is not None:
-                layover_summary.append(f"{layover_airport_id} ({layover_duration} min)")
 
         parsed.append(
             FlightOption(
@@ -275,8 +328,6 @@ def search_travel_explore_exact_pair(
                 stops=stops,
                 booking_link=booking_link,
                 currency=CURRENCY,
-                layovers=layovers,
-                layover_summary=layover_summary,
             )
         )
 
@@ -359,10 +410,10 @@ def search_google_flights_exact_pair(
         "arrival_id": arrival_id,
         "outbound_date": outbound_date,
         "return_date": return_date,
-        "type": 1,                  # round trip
+        "type": 1,
         "travel_class": TRAVEL_CLASS,
-        "stops": 2,                 # 1 stop or fewer
-        "sort_by": 2,               # price
+        "stops": 2,
+        "sort_by": 2,
         "currency": CURRENCY,
         "api_key": SERPAPI_KEY,
     }
@@ -371,6 +422,7 @@ def search_google_flights_exact_pair(
         f"[Stage 2] Exact validation | {origin} -> {arrival_id} | "
         f"{outbound_date} -> {return_date}"
     )
+
     response = requests.get(SERPAPI_URL, params=params, timeout=60)
     response.raise_for_status()
     payload = response.json()
@@ -388,16 +440,25 @@ def search_google_flights_exact_pair(
         if price is None:
             continue
 
-        # airline fields vary a bit in practice
+        segments = parse_segments(item)
+
+        # airline
         airline = item.get("airline")
         if not airline:
             airlines_field = item.get("airlines")
             if isinstance(airlines_field, list) and airlines_field:
                 airline = ", ".join(str(x) for x in airlines_field)
+            elif segments:
+                seg_airlines = []
+                for seg in segments:
+                    a = seg.get("airline")
+                    if a and a not in seg_airlines:
+                        seg_airlines.append(a)
+                airline = ", ".join(seg_airlines) if seg_airlines else "Unknown"
             else:
                 airline = "Unknown"
 
-        # stops fields vary too
+        # stops
         if "number_of_stops" in item:
             stops = int(item.get("number_of_stops", 99))
         elif "stops" in item and isinstance(item["stops"], int):
@@ -413,10 +474,20 @@ def search_google_flights_exact_pair(
         if duration_minutes == 999999:
             duration_minutes = parse_duration_to_minutes(item.get("duration"))
 
+        # booking link
         booking_link = None
         booking_options = item.get("booking_options")
+
         if isinstance(booking_options, list) and booking_options:
-            booking_link = booking_options[0].get("link")
+            first = booking_options[0]
+            if isinstance(first, dict):
+                booking_link = first.get("link")
+
+        # fallback to Google Flights results page
+        if not booking_link:
+            booking_link = payload.get("google_flights_url")
+
+        layovers, layover_summary = parse_layovers(item)
 
         parsed.append(
             FlightOption(
@@ -431,6 +502,9 @@ def search_google_flights_exact_pair(
                 stops=stops,
                 booking_link=booking_link,
                 currency=CURRENCY,
+                layovers=layovers,
+                layover_summary=layover_summary,
+                segments=segments,
             )
         )
 
@@ -560,6 +634,10 @@ def print_summary(payload: Dict[str, Any]) -> None:
             f"{f['departure_date']} -> {f['return_date']} | "
             f"{f['duration_minutes']} min | {f['stops']} stop(s)"
         )
+
+        if f.get("layover_summary"):
+            logger.info(f"   Layovers: {', '.join(f['layover_summary'])}")
+
         if f.get("booking_link"):
             logger.info(f"   Link: {f['booking_link']}")
 
