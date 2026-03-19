@@ -295,6 +295,11 @@ def search_travel_explore_exact_pair(
 
     if payload.get("error"):
         raise RuntimeError(payload["error"])
+    
+    if 'search_metadata' in payload and 'google_flights_url' in payload['search_metadata']:
+        booking_link = payload['search_metadata']['google_flights_url']
+    else:
+        booking_link = None
 
     start_date = payload.get("start_date", outbound_date)
     end_date = payload.get("end_date", return_date)
@@ -310,7 +315,6 @@ def search_travel_explore_exact_pair(
         price = item.get("price")
         duration = parse_duration_to_minutes(item.get("duration"))
         stops = int(item.get("number_of_stops", 99))
-        booking_link = payload.get("google_flights_url")
 
         if dep_airport is None or arr_airport is None or price is None:
             continue
@@ -430,6 +434,12 @@ def search_google_flights_exact_pair(
     if payload.get("error"):
         raise RuntimeError(payload["error"])
 
+    if 'search_metadata' in payload and 'google_flights_url' in payload['search_metadata']:
+        booking_link = payload['search_metadata']['google_flights_url']
+        print("Flight URL:", booking_link)
+    else:
+        print("Flight URL not found in the response")
+
     items = extract_google_flights_items(payload)
     logger.info(f"[Stage 2] Raw google_flights items returned: {len(items)}")
 
@@ -473,19 +483,6 @@ def search_google_flights_exact_pair(
         duration_minutes = parse_duration_to_minutes(item.get("total_duration"))
         if duration_minutes == 999999:
             duration_minutes = parse_duration_to_minutes(item.get("duration"))
-
-        # booking link
-        booking_link = None
-        booking_options = item.get("booking_options")
-
-        if isinstance(booking_options, list) and booking_options:
-            first = booking_options[0]
-            if isinstance(first, dict):
-                booking_link = first.get("link")
-
-        # fallback to Google Flights results page
-        if not booking_link:
-            booking_link = payload.get("google_flights_url")
 
         layovers, layover_summary = parse_layovers(item)
 
